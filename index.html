@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>BABA YAGA — Standalone CQB Nightclub</title>
+<style>
+  :root {
+    --neon-pink: #ff2a6d;
+    --neon-cyan: #05d9e8;
+    --neon-amber: #ffbe0b;
+    --bg-dark: #06070d;
+    --glass: rgba(10, 12, 22, 0.78);
+    --border: rgba(255, 255, 255, 0.18);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-user-select: none; user-select: none; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: var(--bg-dark); font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; color: #f5f7ff; touch-action: none; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #boot-overlay {
+    position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px;
+    background: radial-gradient(circle at 50% 35%, rgba(5,217,232,0.16), rgba(6,7,13,0.96) 70%);
+    transition: opacity 0.35s ease;
+  }
+  #boot-overlay.ready { opacity: 0; pointer-events: none; }
+  #boot-overlay h1 { font-size: clamp(2rem, 6vw, 3.8rem); letter-spacing: 0.22em; text-transform: uppercase; text-shadow: 0 0 24px rgba(255,42,109,0.6); }
+  .boot-track { width: min(360px, 80vw); height: 8px; border-radius: 99px; background: rgba(255,255,255,0.12); overflow: hidden; border: 1px solid var(--border); }
+  #boot-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--neon-cyan), var(--neon-pink)); transition: width 0.2s ease; }
+  #boot-status { font-size: 0.78rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--neon-cyan); }
+
+  /* Adrenaline Focus Overlay & HUD */
+  #fx-focus {
+    position: fixed; inset: 0; pointer-events: none; z-index: 5; opacity: 0;
+    box-shadow: inset 0 0 120px rgba(5, 217, 232, 0.7), inset 0 0 40px rgba(255, 190, 11, 0.35);
+    transition: opacity 0.12s ease;
+  }
+  #focus-hud {
+    position: fixed; top: 14px; right: 14px; z-index: 20; width: 200px;
+    background: var(--glass); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; backdrop-filter: blur(8px); font-size: 0.72rem;
+    letter-spacing: 0.1em; text-transform: uppercase;
+  }
+  .focus-row { display: flex; justify-content: space-between; margin-bottom: 4px; color: var(--neon-cyan); font-weight: 700; }
+  .focus-track { width: 100%; height: 7px; background: rgba(255,255,255,0.12); border-radius: 99px; overflow: hidden; margin-bottom: 6px; }
+  #focus-fill { height: 100%; width: 100%; background: linear-gradient(90deg, var(--neon-cyan), var(--neon-amber)); transition: width 0.08s linear; }
+  #momentum-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--neon-pink), var(--neon-amber)); transition: width 0.08s linear; }
+  .focus-hint { font-size: 0.65rem; opacity: 0.72; text-transform: none; letter-spacing: 0.02em; margin-top: 2px; }
+</style>
+</head>
+<body>
+<div id="boot-overlay">
+  <h1>Baba Yaga</h1>
+  <div class="boot-track"><div id="boot-fill"></div></div>
+  <div id="boot-status">Initializing standalone build...</div>
+</div>
+<div id="fx-focus"></div>
+<div id="focus-hud">
+  <div class="focus-row"><span>Adrenaline Focus</span><span id="focus-pct">100%</span></div>
+  <div class="focus-track"><div id="focus-fill"></div></div>
+  <div class="focus-row" style="color: var(--neon-pink);"><span>Momentum</span><span id="momentum-pct">0%</span></div>
+  <div class="focus-track"><div id="momentum-fill"></div></div>
+  <div class="focus-hint">Shift: Focus • Space: Dodge • F: Finisher</div>
+</div>
+<canvas id="game-canvas"></canvas>
+
+<script type="module">
+  import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js';
+
+  // =========================================================================
+  // BABA YAGA — Enhanced Adrenaline Focus System (Inlined Standalone)
+  // Pairs slow-mo with high-velocity kinetic momentum, cinematic dynamic
+  // camera shifts, dodge-while-firing mechanics, and brute-force finishers.
+  // =========================================================================
+  class AdrenalineFocusSystem {
+    constructor(camera, options = {}) {
+      this.camera = camera;
+
+      // Tuning configuration
+      this.config = {
+        maxFocus: 100,
+        drainPerSec: 22,
+        regenPerSec: 12,
+        worldTimeScaleFocus: 0.32, // Slow-mo world speed
+        playerKineticMultiplier: 1.75, // Player remains high-velocity relative to world
+        baseFov: options.baseFov ?? 65,
+        focusFov: 56,
+        dashFov: 76,
+        finisherFov: 49,
+        maxTiltRad: 0.105, // ~6 deg Dutch tilt on lateral dodge
+        dodgeSpeed: 18.5,
+        dodgeDuration: 0.38,
+        dodgeIFrames: 0.28,
+        dodgeCooldown: 0.55,
+        dodgeCost: 14,
+        finisherRange: 3.4,
+        finisherHitstopSec: 0.085,
+        finisherShockwaveRadius: 5.5,
+        finisherFocusReward: 28,
+        nearMissFocusReward: 12,
+        ...options,
+      };
+
+      // Runtime state
+      this.focus = this.config.maxFocus;
+      this.active = false;
+      this.worldTimeScale = 1.0;
+      this.momentum = 0; // 0..1 kinetic momentum charge
+
+      // Player kinetic velocity (X/Z plane)
+      this.velocity = { x: 0, z: 0 };
+
+      // Dodge-while-firing state
+      this.dodgeTimer = 0;
+      this.dodgeCooldownTimer = 0;
+      this.dodgeDir = { x: 0, z: 0 };
+      this.iFrameTimer = 0;
+      this.canFireWhileDodging = true;
+
+      // Brute-force finisher state
+      this.finisherTimer = 0;
+      this.hitstopTimer = 0;
+      this.shakeIntensity = 0;
+      this.currentRoll = 0;
+      this.currentFov = this.config.baseFov;
+      this.cameraOffset = { x: 0, y: 0, z: 0 };
+
+      // Optional UI / VFX hooks
+      this.onOverlayUpdate = options.onOverlayUpdate ?? null;
+      this.onFinisherImpact = options.onFinisherImpact ?? null;
+      this.onShockwave = options.onShockwave ?? null;
+    }
+
+    /** Toggle or hold Adrenaline Focus state. */
+    setActive(nextState) {
+      if (nextState && this.focus > 8) {
+        this.active = true;
+      } else if (!nextState) {
+        this.active = false;
+      }
+    }
+
+    toggle() {
+      this.setActive(!this.active);
+    }
+
+    /**
+     * Launch a high-velocity tactical dodge/slide in (dirX, dirZ)
+     * without interrupting weapon firing (dodge-while-firing).
+     */
+    triggerDodge(dirX, dirZ) {
+      if (this.dodgeCooldownTimer > 0) return false;
+      const len = Math.hypot(dirX, dirZ);
+      if (len < 0.01) return false;
+
+      const nx = dirX / len;
+      const nz = dirZ / len;
+      const momentumBonus = 1 + this.momentum * 0.25;
+      const speed = this.config.dodgeSpeed * momentumBonus;
+
+      this.dodgeDir.x = nx;
+      this.dodgeDir.z = nz;
+      this.velocity.x = nx * speed;
+      this.velocity.z = nz * speed;
+
+      this.dodgeTimer = this.config.dodgeDuration;
+      this.dodgeCooldownTimer = this.config.dodgeCooldown;
+      this.iFrameTimer = this.config.dodgeIFrames;
+      this.canFireWhileDodging = true;
+
+      // Boost kinetic momentum on aggressive dodge
+      this.momentum = Math.min(1, this.momentum + 0.22);
+      if (this.active) {
+        this.focus = Math.max(0, this.focus - this.config.dodgeCost * 0.6);
+      }
+
+      return true;
+    }
+
+    /** Returns true when player is currently invulnerable during a dodge. */
+    isInvulnerable() {
+      return this.iFrameTimer > 0 || this.finisherTimer > 0;
+    }
+
+    /** Returns weapon spread multiplier (tighter during Focus + dodge-fire). */
+    getSpreadMultiplier() {
+      if (this.active && this.dodgeTimer > 0) return 0.55;
+      if (this.active) return 0.65;
+      if (this.dodgeTimer > 0) return 0.85;
+      return 1.0;
+    }
+
+    /** Reward Focus when enemy fire narrowly misses during a dodge. */
+    registerNearMiss() {
+      if (this.dodgeTimer > 0) {
+        this.focus = Math.min(this.config.maxFocus, this.focus + this.config.nearMissFocusReward);
+        this.momentum = Math.min(1, this.momentum + 0.15);
+      }
+    }
+
+    /**
+     * Execute a brute-force impact finisher on a nearby staggered/low-HP target.
+     * Returns an impact descriptor or null if out of range.
+     */
+    attemptFinisher(playerPos, target, nearbyEnemies = []) {
+      if (!target || this.finisherTimer > 0) return null;
+      const dx = target.x - playerPos.x;
+      const dz = target.z - playerPos.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > this.config.finisherRange) return null;
+
+      const nx = dist > 0.001 ? dx / dist : 0;
+      const nz = dist > 0.001 ? dz / dist : -1;
+
+      // High-momentum lunge impulse toward target
+      this.velocity.x = nx * 24;
+      this.velocity.z = nz * 24;
+      this.finisherTimer = 0.42;
+      this.hitstopTimer = this.config.finisherHitstopSec;
+      this.shakeIntensity = 0.55;
+      this.momentum = Math.min(1, this.momentum + 0.45);
+      this.focus = Math.min(this.config.maxFocus, this.focus + this.config.finisherFocusReward);
+
+      const damage = 140 + Math.round(this.momentum * 60);
+      const shockwaveHits = [];
+
+      for (const enemy of nearbyEnemies) {
+        if (enemy === target) continue;
+        const ex = enemy.x - target.x;
+        const ez = enemy.z - target.z;
+        const ed = Math.hypot(ex, ez);
+        if (ed <= this.config.finisherShockwaveRadius && ed > 0.01) {
+          const force = (1 - ed / this.config.finisherShockwaveRadius) * 14;
+          shockwaveHits.push({
+            enemy,
+            knockX: (ex / ed) * force,
+            knockZ: (ez / ed) * force,
+            damage: Math.round(35 * (1 - ed / this.config.finisherShockwaveRadius)),
+          });
+        }
+      }
+
+      const impact = { target, damage, shockwaveHits, point: { x: target.x, z: target.z } };
+      this.onFinisherImpact?.(impact);
+      if (shockwaveHits.length > 0) this.onShockwave?.(impact);
+      return impact;
+    }
+
+    /**
+     * Per-frame update. Returns { worldDt, playerDt, worldTimeScale, active, momentum, velocity, canFire }.
+     */
+    update(rawDt, inputMove = { x: 0, z: 0 }) {
+      const dt = Math.min(rawDt, 0.05);
+
+      // Hitstop micro-freeze for brutal finisher weight
+      if (this.hitstopTimer > 0) {
+        this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
+        this._updateCamera(dt, inputMove);
+        return {
+          worldDt: 0,
+          playerDt: 0,
+          worldTimeScale: 0,
+          active: this.active,
+          momentum: this.momentum,
+        };
+      }
+
+      // Drain / regen Focus meter
+      if (this.active) {
+        this.focus = Math.max(0, this.focus - this.config.drainPerSec * dt);
+        if (this.focus <= 0) this.active = false;
+      } else {
+        this.focus = Math.min(this.config.maxFocus, this.focus + this.config.regenPerSec * dt);
+        this.momentum = Math.max(0, this.momentum - 0.18 * dt);
+      }
+
+      // Smooth time-scale interpolation
+      const targetScale = this.active ? this.config.worldTimeScaleFocus : 1.0;
+      this.worldTimeScale += (targetScale - this.worldTimeScale) * Math.min(1, dt * 12);
+
+      const worldDt = dt * this.worldTimeScale;
+      const playerDt = this.active
+        ? worldDt * this.config.playerKineticMultiplier / this.config.worldTimeScaleFocus * 0.55
+        : dt;
+
+      // Timers
+      if (this.dodgeTimer > 0) this.dodgeTimer = Math.max(0, this.dodgeTimer - dt);
+      if (this.dodgeCooldownTimer > 0) this.dodgeCooldownTimer = Math.max(0, this.dodgeCooldownTimer - dt);
+      if (this.iFrameTimer > 0) this.iFrameTimer = Math.max(0, this.iFrameTimer - dt);
+      if (this.finisherTimer > 0) this.finisherTimer = Math.max(0, this.finisherTimer - dt);
+
+      // Kinetic momentum decay when not dodging
+      if (this.dodgeTimer <= 0 && this.finisherTimer <= 0) {
+        const drag = Math.exp(-8.5 * dt);
+        this.velocity.x *= drag;
+        this.velocity.z *= drag;
+      }
+
+      this._updateCamera(dt, inputMove);
+
+      if (this.onOverlayUpdate) {
+        const intensity = this.active ? 0.85 : this.dodgeTimer > 0 ? 0.45 : 0;
+        this.onOverlayUpdate({
+          active: this.active,
+          focusPct: this.focus / this.config.maxFocus,
+          momentum: this.momentum,
+          overlayIntensity: intensity,
+        });
+      }
+
+      return {
+        worldDt,
+        playerDt,
+        worldTimeScale: this.worldTimeScale,
+        active: this.active,
+        momentum: this.momentum,
+        velocity: { ...this.velocity },
+        canFire: this.canFireWhileDodging,
+      };
+    }
+
+    _updateCamera(dt, inputMove) {
+      if (!this.camera) return;
+
+      // Dynamic FOV shift
+      let targetFov = this.config.baseFov;
+      if (this.finisherTimer > 0) {
+        targetFov = this.config.finisherFov;
+      } else if (this.dodgeTimer > 0) {
+        targetFov = this.config.dashFov;
+      } else if (this.active) {
+        targetFov = this.config.focusFov;
+      }
+
+      this.currentFov += (targetFov - this.currentFov) * Math.min(1, dt * 10);
+      if (Math.abs(this.camera.fov - this.currentFov) > 0.05) {
+        this.camera.fov = this.currentFov;
+        this.camera.updateProjectionMatrix();
+      }
+
+      // Dutch tilt on lateral dodge / strafe
+      const lateral = this.dodgeTimer > 0 ? this.dodgeDir.x : inputMove.x * 0.45;
+      const targetRoll = -lateral * this.config.maxTiltRad;
+      this.currentRoll += (targetRoll - this.currentRoll) * Math.min(1, dt * 11);
+      this.camera.rotation.z = this.currentRoll;
+
+      // Decay impact camera shake
+      if (this.shakeIntensity > 0.001) {
+        this.cameraOffset.x = (Math.random() - 0.5) * this.shakeIntensity * 0.35;
+        this.cameraOffset.y = (Math.random() - 0.5) * this.shakeIntensity * 0.25;
+        this.shakeIntensity *= Math.exp(-12 * dt);
+      } else {
+        this.cameraOffset.x = 0;
+        this.cameraOffset.y = 0;
+        this.shakeIntensity = 0;
+      }
+    }
+  }
+
+  // =========================================================================
+  // SCENE BOOTSTRAP & STANDALONE INTEGRATION
+  // =========================================================================
+  const canvas = document.getElementById('game-canvas');
+  const bootOverlay = document.getElementById('boot-overlay');
+  const bootFill = document.getElementById('boot-fill');
+  const bootStatus = document.getElementById('boot-status');
+  const fxFocus = document.getElementById('fx-focus');
+  const focusFill = document.getElementById('focus-fill');
+  const focusPctEl = document.getElementById('focus-pct');
+  const momentumFill = document.getElementById('momentum-fill');
+  const momentumPctEl = document.getElementById('momentum-pct');
+
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x070a0f);
+  scene.fog = new THREE.FogExp2(0x070a0f, 0.018);
+
+  const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.1, 220);
+  camera.position.set(0, 2.2, 6);
+
+  scene.add(new THREE.AmbientLight(0x1b2632, 0.9));
+  const dirLight = new THREE.DirectionalLight(0xb8d4f0, 1.4);
+  dirLight.position.set(12, 24, 10);
+  scene.add(dirLight);
+
+  const floorMat = new THREE.MeshStandardMaterial({
+    color: 0x1e242c,
+    roughness: 0.35,
+    metalness: 0.3,
+  });
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(80, 120), floorMat);
+  floor.rotation.x = -Math.PI / 2;
+  scene.add(floor);
+
+  const adrenalineFocus = new AdrenalineFocusSystem(camera, {
+    baseFov: 65,
+    onOverlayUpdate: ({ focusPct, momentum, overlayIntensity }) => {
+      fxFocus.style.opacity = overlayIntensity.toFixed(2);
+      const fPct = Math.round(focusPct * 100);
+      const mPct = Math.round(momentum * 100);
+      focusFill.style.width = fPct + '%';
+      focusPctEl.textContent = fPct + '%';
+      momentumFill.style.width = mPct + '%';
+      momentumPctEl.textContent = mPct + '%';
+    },
+  });
+  window.__BABA_YAGA_FOCUS__ = adrenalineFocus;
+
+  const keys = {};
+  window.addEventListener('keydown', (e) => {
+    const k = e.key.toLowerCase();
+    keys[k] = true;
+    if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+      adrenalineFocus.toggle();
+    } else if (e.code === 'Space') {
+      const moveX = (keys['d'] ? 1 : 0) - (keys['a'] ? 1 : 0);
+      const moveZ = (keys['s'] ? 1 : 0) - (keys['w'] ? 1 : 0);
+      adrenalineFocus.triggerDodge(moveX || 1, moveZ || 0);
+    } else if (k === 'f') {
+      const playerPos = { x: camera.position.x, z: camera.position.z };
+      const dummyTarget = { x: camera.position.x, z: camera.position.z - 2.4 };
+      adrenalineFocus.attemptFinisher(playerPos, dummyTarget, []);
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    keys[e.key.toLowerCase()] = false;
+  });
+
+  function bootstrap() {
+    bootFill.style.width = '100%';
+    bootStatus.textContent = 'Ready — Adrenaline Focus inlined';
+    setTimeout(() => bootOverlay.classList.add('ready'), 250);
+
+    let lastTime = performance.now();
+    const baseCamY = 2.2;
+    function animate(now) {
+      requestAnimationFrame(animate);
+      const rawDt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+
+      const inputMove = {
+        x: (keys['d'] ? 1 : 0) - (keys['a'] ? 1 : 0),
+        z: (keys['s'] ? 1 : 0) - (keys['w'] ? 1 : 0),
+      };
+      const focusState = adrenalineFocus.update(rawDt, inputMove);
+      const moveSpeed = 6.5 * focusState.playerDt;
+      camera.position.x += (inputMove.x * moveSpeed) + (adrenalineFocus.velocity.x * rawDt * 0.35) + adrenalineFocus.cameraOffset.x;
+      camera.position.z += (inputMove.z * moveSpeed) + (adrenalineFocus.velocity.z * rawDt * 0.35);
+      camera.position.y = baseCamY + adrenalineFocus.cameraOffset.y;
+
+      renderer.render(scene, camera);
+    }
+    requestAnimationFrame(animate);
+  }
+
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  bootstrap();
+</script>
+</body>
+</html>
